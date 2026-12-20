@@ -1,0 +1,44 @@
+# Distributed sweeps with generated explicit incidences
+
+**Status:** ready-for-decomposition
+
+**Target:** host formula and solver internals, bsp-cuda, tests and benchmarks
+
+**Parents:** [Manifest](../spec-manifest.md) · [Decision record](../decision-record.md)
+
+An internal experiment generates one explicit formula in host RAM, partitions its state across a configurable set of GPUs on one server and runs synchronous survey-propagation sweeps.
+
+## Requirements and acceptance
+
+| ID | Requirement and acceptance | Decisions |
+| --- | --- | --- |
+| R001 | Preserve the existing generator and traversal order for supported inputs. Equal n, k, alpha and seed produce the same ordered signed clauses as the current generator. Check fixed seeds against the current path. Accept general clause widths in the sweep interface and test mixed widths through explicit fixtures alongside uniform 3-SAT and 4-SAT. | D005, D009–D011 |
+| R002 | Choose index widths automatically for global counts, offsets and identities. Keep compact local indices where all offsets and dispatch arithmetic fit. Validate launch sizes and either tile or reject an unrepresentable launch with a clear error. Test global IDs and offsets around the u32 boundary without allocating a full large formula. Audit the generator, explicit topology and experimental construction for truncation and overflow. | D001, D004 |
+| R003 | Build a deterministic partition using contiguous variable and clause ranges as the first baseline. Give every node exactly one owner and every incidence one stable identity. Keep both directions of the boundary mapping and report work, resident bytes and cut incidences by device. Test ownership and mappings with empty partitions, uneven ranges and cross-device edges. | D003, D008 |
+| R004 | Provide an internal entry point that selects a configurable set of distinct devices and an explicit f32 or f64 precision. Validate the selection and report invalid devices, budget failures and unsupported numeric conversions with context. Select peer transfer per directed route when supported, otherwise stage through host memory with bounded buffers. Test both paths on hardware, including a forced host path for comparison. | D003–D004, D006 |
+| R005 | Compute variable-to-clause cavity messages from the same prior sweep's clause-to-variable surveys. Deliver boundary cavity messages before dependent clause updates. Deliver the updated boundary surveys before the next cavity sweep. Preserve the existing damping rule and reduce the maximum absolute difference between the undamped update and the previous survey across devices. Aggregate stop and error status at the sweep boundary. | D006–D007 |
+| R006 | Compare a CPU partition simulator against the independent scalar recurrence from the same initial message state, then compare CUDA against both on small cases in f32 and f64. Compare per-incidence messages and global residual after each completed sweep. Include zero messages, subnormal products, unit and empty clauses as applicable to the scalar contract, high-degree variables, and mixed clause widths. Check error and stopping behavior explicitly. | D007, D009, D011 |
+| R007 | Demonstrate correct sweeps on at least two real CUDA devices. Demonstrate a completed bounded sweep run whose required resident payload exceeds usable VRAM on any one selected device in the same precision. Document the single-device ceiling using a capacity estimate and, where feasible, a controlled single-device comparison. Separate memory limits from index or dispatch limits in the evidence. Report hardware, topology, precision, formula parameters, seed, stopping policy, setup time, sweep time, bytes transferred, peak host RAM and peak VRAM per GPU. | D001–D004, D007–D008 |
+
+## Contracts and test seams
+
+Keep the existing Rust, Python and CLI interfaces compatible. For controlled comparisons, the internal sweep interface must accept or reconstruct common initial surveys and expose completed sweep count, residual and error status. Small tests may gather messages by global identity. Capacity runs should avoid gathering full device state or requiring a second complete host solver state. Count persistent topology, messages, staging buffers, layout construction and temporary allocations when reporting memory.
+
+Use the current scalar recurrence and single-device CUDA sweep behavior as independent comparison points. The partition simulator and index tests must run without a GPU. Compile and link CUDA through the repository's existing checks and report real device coverage separately. Select and document tolerances before the device comparison, with explicit handling near epsilon for tests of early stopping.
+
+## Dependencies and non-goals
+
+This is the foundation for DIMACS and Feistel. The scope ends at sweep execution and its diagnostics. Decimation, fix/release orchestration, backtracking, complexity and bias observables, SAT search, public CLI/Python configuration and multi-node execution belong to later work.
+
+## Open items
+
+U001 gates the real-device capacity workload. U002 governs tolerances and memory evidence. U003 governs the measured maximum and potential partition refinements. Capacity may differ between precisions and across machines.
+
+## Tickets and revisions
+
+- [HPC-1](https://linear.app/bsp-rs/issue/HPC-1/generate-explicit-formulas-with-size-aware-indices) — R001–R002.
+- [HPC-2](https://linear.app/bsp-rs/issue/HPC-2/run-synchronous-partitioned-sweeps-on-the-cpu-reference) — R001, R003, R005–R006. Blocked by [HPC-1](https://linear.app/bsp-rs/issue/HPC-1/generate-explicit-formulas-with-size-aware-indices).
+- [HPC-3](https://linear.app/bsp-rs/issue/HPC-3/execute-explicit-partitioned-sweeps-on-cuda) — R002–R006. Blocked by [HPC-2](https://linear.app/bsp-rs/issue/HPC-2/run-synchronous-partitioned-sweeps-on-the-cpu-reference).
+- [HPC-4](https://linear.app/bsp-rs/issue/HPC-4/validate-correctness-and-capacity-on-multiple-gpus) — R004, R006–R007. Blocked by [HPC-3](https://linear.app/bsp-rs/issue/HPC-3/execute-explicit-partitioned-sweeps-on-cuda).
+
+- Initial version. Linear tickets published and dependencies verified.
