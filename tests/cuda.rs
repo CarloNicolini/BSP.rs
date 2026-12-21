@@ -14,6 +14,132 @@ fn compare(a: &[f64], b: &[f64], tolerance: f64) {
         assert!((a - b).abs() <= tolerance, "edge {e}: {a} != {b}");
     }
 }
+
+#[test]
+fn partitioned_cuda_rejects_duplicate_devices_before_device_access() {
+    let result = bsp_cuda::PartitionedSweep::new(1, &[0, 1], &[0], &[0.2], &[0, 0], true, false);
+    assert!(matches!(result, Err(e) if e.contains("distinct")));
+}
+
+#[test]
+#[ignore = "requires at least two NVIDIA GPUs on one host"]
+fn partitioned_cuda_small_alpha_four_matches_cpu_after_every_sweep() {
+    let ids: Vec<i32> = std::env::var("BSP_TEST_CUDA_DEVICES")
+        .unwrap_or_else(|_| "0,1".into())
+        .split(',')
+        .map(|s| s.parse().unwrap())
+        .collect();
+    assert!(ids.len() >= 2);
+    let mut fixtures: Vec<_> = [(33, 3), (65, 17)]
+        .into_iter()
+        .map(|(n, seed)| Formula::random(3, 4.0, n, seed).unwrap())
+        .collect();
+    fixtures.push(Formula::new(5, vec![vec![1, -3], vec![2, -4, 5], vec![-1, 3, 4, -5]]).unwrap());
+    for f in fixtures {
+        let mut offsets = vec![0u32];
+        let mut literals = Vec::new();
+        for clause in f.clauses() {
+            literals.extend(
+                clause
+                    .into_iter()
+                    .map(|lit| (lit.unsigned_abs() - 1) * 2 + u32::from(lit < 0)),
+            );
+            offsets.push(literals.len() as u32);
+        }
+        let values: Vec<_> = (0..f.edges())
+            .map(|e| {
+                if e % 17 == 0 {
+                    0.0
+                } else {
+                    0.02 + 0.001 * ((e * 37) % 161) as f64
+                }
+            })
+            .collect();
+        for fp32 in [true, false] {
+            let tolerance = if fp32 { 3e-6 } else { 3e-13 };
+            let initial: Vec<_> = values
+                .iter()
+                .map(|&x| if fp32 { f64::from(x as f32) } else { x })
+                .collect();
+            let options = Options {
+                damping: 0.2,
+                ..Options::default()
+            };
+            let mut cpu = Solver::new(f.clone(), options).unwrap();
+            cpu.set_messages(&initial).unwrap();
+            let mut sizes = vec![1, 2, ids.len()];
+            sizes.dedup();
+            let mut cases = Vec::new();
+            for count in sizes {
+                for force_host in [false, true] {
+                    if count == 1 && force_host {
+                        continue;
+                    }
+                    let mut gpu = bsp_cuda::PartitionedSweep::new(
+                        f.n(),
+                        &offsets,
+                        &literals,
+                        &initial,
+                        &ids[..count],
+                        fp32,
+                        force_host,
+                    )
+                    .unwrap();
+                    let mut eta = vec![0.0; initial.len()];
+                    gpu.snapshot(&mut eta).unwrap();
+                    compare(&eta, &initial, 0.0);
+                    assert_eq!(gpu.cut_edges() == 0, count == 1);
+                    for sweep in 0..5 {
+                        let before =
+                            fp32.then(|| common::f32_oracle(&f, &eta, cpu.assignment(), 0.0));
+                        let oracle =
+                            fp32.then(|| common::f32_oracle(&f, &eta, cpu.assignment(), 0.2));
+                        let report = gpu.sweep(0.2).unwrap();
+                        assert!(
+                            report.completed && !report.numerical_error && !report.contradiction,
+                            "{report:?}"
+                        );
+                        assert_eq!(
+                            report.peer_bytes + report.host_bytes,
+                            2 * gpu.cut_edges() * if fp32 { 4 } else { 8 }
+                        );
+                        if force_host {
+                            assert_eq!(report.peer_bytes, 0);
+                        }
+                        if let Some(raw) = before {
+                            let r = raw
+                                .iter()
+                                .zip(&eta)
+                                .map(|(&a, &b)| f64::from((a as f32 - b as f32).abs()))
+                                .fold(0.0, f64::max);
+                            assert!((r - report.residual).abs() <= tolerance);
+                        }
+                        gpu.snapshot(&mut eta).unwrap();
+                        if let Some(oracle) = oracle {
+                            compare(&eta, &oracle, tolerance);
+                        }
+                        if sweep == 4 {
+                            eprintln!("n={} m={} fp32={fp32} gpus={count} force_host={force_host} cut={} device_bytes={:?} {report:?}",
+                                f.n(), f.m(), gpu.cut_edges(), gpu.allocated_bytes());
+                        }
+                        cases.push((sweep, report.residual, eta.clone()));
+                    }
+                }
+            }
+            for sweep in 0..5 {
+                let residual = cpu.sweep().unwrap();
+                for (_, r, eta) in cases.iter().filter(|(i, _, _)| *i == sweep) {
+                    assert!(
+                        (residual - r).abs() <= tolerance,
+                        "{sweep}: {residual} != {r}"
+                    );
+                    compare(cpu.messages(), eta, tolerance);
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn invalid_cuda_topology_is_rejected_without_device_access() {
     let bad = bsp_cuda::Topology {

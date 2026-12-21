@@ -12,7 +12,8 @@ struct Patch {
   unsigned index, op;
   int value;
 };
-constexpr unsigned SLOTS = 36;
+constexpr unsigned SLOTS = 40;
+constexpr unsigned ROUTE_INDICES = 36, ROUTE_SEND = 37, ROUTE_RECV = 38;
 struct Params {
   void *b[SLOTS];
   unsigned n, m, base, count, observables;
@@ -105,6 +106,19 @@ template <class T> __global__ void pack_eta(Params p) {
   if (p.observables && !buf<unsigned>(p, 6)[buf<unsigned>(p, 4)[e]])
     x = -x;
   buf<T>(p, 32)[k] = x;
+}
+// The host supplies local edge indices and unique scatter targets per phase.
+template <class T, unsigned Slot, bool Gather>
+__global__ void route_messages(Params p) {
+  unsigned k = tid();
+  if (k >= p.count)
+    return;
+  size_t i = size_t(p.base) + k;
+  unsigned edge = buf<unsigned>(p, ROUTE_INDICES)[i];
+  if (Gather)
+    buf<T>(p, ROUTE_SEND)[i] = buf<T>(p, Slot)[edge];
+  else
+    buf<T>(p, Slot)[edge] = buf<T>(p, ROUTE_RECV)[i];
 }
 template <class T> __global__ void cavities(Params p) {
   unsigned *ids = buf<unsigned>(p, 21);
@@ -611,6 +625,7 @@ struct Context {
   int device = 0;
   cudaStream_t stream = nullptr;
   cudaEvent_t start = nullptr, end = nullptr;
+  void *route_staging = nullptr;
   char name[256]{};
 };
 static bool checked(cudaError_t code, char *error, size_t size) {
@@ -636,19 +651,27 @@ extern "C" void bsp_cuda_drop(void *ptr) {
     cudaEventDestroy(c->end);
   if (c->stream)
     cudaStreamDestroy(c->stream);
+  if (c->route_staging)
+    cudaFreeHost(c->route_staging);
   delete c;
 }
-extern "C" void *bsp_cuda_new(bool fp32, char *error, size_t size) {
+extern "C" void *bsp_cuda_new_on(int device, bool fp32, char *error,
+                                size_t size) {
+  cudaDeviceProp props;
+  if (!checked(cudaSetDevice(device), error, size) ||
+      !checked(cudaGetDeviceProperties(&props, device), error, size)) {
+    // The caller receives this error. Do not report it again on a later launch.
+    cudaGetLastError();
+    return nullptr;
+  }
   Context *c = new (std::nothrow) Context;
   if (!c) {
     snprintf(error, size, "CUDA owner allocation failed");
     return nullptr;
   }
   c->fp32 = fp32;
-  cudaDeviceProp props;
-  if (!checked(cudaSetDevice(0), error, size) ||
-      !checked(cudaGetDeviceProperties(&props, 0), error, size) ||
-      !checked(cudaStreamCreateWithFlags(&c->stream, cudaStreamNonBlocking),
+  c->device = device;
+  if (!checked(cudaStreamCreateWithFlags(&c->stream, cudaStreamNonBlocking),
                error, size) ||
       !checked(cudaEventCreate(&c->start), error, size) ||
       !checked(cudaEventCreate(&c->end), error, size)) {
@@ -658,6 +681,9 @@ extern "C" void *bsp_cuda_new(bool fp32, char *error, size_t size) {
   snprintf(c->name, sizeof(c->name), "%s (sm_%d%d)", props.name, props.major,
            props.minor);
   return c;
+}
+extern "C" void *bsp_cuda_new(bool fp32, char *error, size_t size) {
+  return bsp_cuda_new_on(0, fp32, error, size);
 }
 extern "C" const char *bsp_cuda_name(void *ptr) {
   return static_cast<Context *>(ptr)->name;
@@ -714,6 +740,99 @@ extern "C" bool bsp_cuda_read(void *ptr, unsigned slot, void *data,
                  error, size) &&
          checked(cudaStreamSynchronize(c->stream), error, size);
 }
+extern "C" bool bsp_cuda_sync(void *ptr, char *error, size_t size) {
+  Context *c = static_cast<Context *>(ptr);
+  return checked(cudaSetDevice(c->device), error, size) &&
+         checked(cudaStreamSynchronize(c->stream), error, size);
+}
+static bool fits_range(size_t capacity, size_t offset, size_t count) {
+  return offset <= capacity && count <= capacity - offset;
+}
+static bool peer_unavailable(cudaError_t code) {
+  return code == cudaErrorPeerAccessUnsupported ||
+         code == cudaErrorTooManyPeers || code == cudaErrorNotSupported;
+}
+// All gather streams must already be synchronized. Transfer calls that share
+// a context must be serialized, since the destination owns the staging buffer.
+extern "C" bool bsp_cuda_route(void *src, void *dst, size_t src_offset,
+                                size_t dst_offset, size_t bytes,
+                                bool force_host, bool *peer, char *error,
+                                size_t size) {
+  Context *s = static_cast<Context *>(src), *d = static_cast<Context *>(dst);
+  if (peer)
+    *peer = false;
+  if (!fits_range(s->lengths[ROUTE_SEND], src_offset, bytes) ||
+      !fits_range(d->lengths[ROUTE_RECV], dst_offset, bytes) ||
+      (bytes && (!s->buffers[ROUTE_SEND] || !d->buffers[ROUTE_RECV]))) {
+    snprintf(error, size, "CUDA route exceeds send or receive buffer");
+    return false;
+  }
+  if (!bytes)
+    return true;
+
+  auto *from = static_cast<char *>(s->buffers[ROUTE_SEND]) + src_offset;
+  auto *to = static_cast<char *>(d->buffers[ROUTE_RECV]) + dst_offset;
+  if (!checked(cudaSetDevice(d->device), error, size))
+    return false;
+  if (!force_host && s->device == d->device)
+    return checked(cudaMemcpyAsync(to, from, bytes, cudaMemcpyDeviceToDevice,
+                                   d->stream),
+                   error, size) &&
+           checked(cudaStreamSynchronize(d->stream), error, size);
+  if (!force_host) {
+    int access = 0;
+    cudaError_t code = cudaDeviceCanAccessPeer(&access, d->device, s->device);
+    if (code == cudaSuccess && access) {
+      // Peer access belongs to the device pair, not to an individual Context.
+      code = cudaDeviceEnablePeerAccess(s->device, 0);
+      if (code == cudaErrorPeerAccessAlreadyEnabled) {
+        cudaGetLastError();
+        code = cudaSuccess;
+      }
+      if (code == cudaSuccess) {
+        code = cudaMemcpyPeerAsync(to, d->device, from, s->device, bytes,
+                                   d->stream);
+        if (code == cudaSuccess) {
+          if (!checked(cudaStreamSynchronize(d->stream), error, size))
+            return false;
+          if (peer)
+            *peer = true;
+          return true;
+        }
+      }
+    }
+    if (code != cudaSuccess) {
+      if (!peer_unavailable(code))
+        return checked(code, error, size);
+      cudaGetLastError();
+    }
+  }
+
+  constexpr size_t staging_bytes = 4 * 1024 * 1024;
+  if (!d->route_staging &&
+      !checked(cudaHostAlloc(&d->route_staging, staging_bytes,
+                             cudaHostAllocPortable),
+               error, size))
+    return false;
+  while (bytes) {
+    size_t chunk = bytes < staging_bytes ? bytes : staging_bytes;
+    if (!checked(cudaSetDevice(s->device), error, size) ||
+        !checked(cudaMemcpyAsync(d->route_staging, from, chunk,
+                                 cudaMemcpyDeviceToHost, s->stream),
+                 error, size) ||
+        !checked(cudaStreamSynchronize(s->stream), error, size) ||
+        !checked(cudaSetDevice(d->device), error, size) ||
+        !checked(cudaMemcpyAsync(to, d->route_staging, chunk,
+                                 cudaMemcpyHostToDevice, d->stream),
+                 error, size) ||
+        !checked(cudaStreamSynchronize(d->stream), error, size))
+      return false;
+    from += chunk;
+    to += chunk;
+    bytes -= chunk;
+  }
+  return true;
+}
 extern "C" bool bsp_cuda_begin(void *ptr, char *error, size_t size) {
   Context *c = static_cast<Context *>(ptr);
   return checked(cudaSetDevice(c->device), error, size) &&
@@ -722,7 +841,8 @@ extern "C" bool bsp_cuda_begin(void *ptr, char *error, size_t size) {
 extern "C" bool bsp_cuda_checkpoint(void *ptr, size_t bytes, char *error,
                                     size_t size) {
   Context *c = static_cast<Context *>(ptr);
-  return checked(cudaMemcpyAsync(c->buffers[22], c->buffers[8], bytes,
+  return checked(cudaSetDevice(c->device), error, size) &&
+         checked(cudaMemcpyAsync(c->buffers[22], c->buffers[8], bytes,
                                  cudaMemcpyDeviceToDevice, c->stream),
                  error, size);
 }
@@ -791,6 +911,18 @@ static void launch(Context *c, unsigned kind, Params p, unsigned count) {
   case 15:
     pack_eta<T><<<blocks, 256, 0, c->stream>>>(p);
     break;
+  case 16:
+    route_messages<T, 1, true><<<blocks, 256, 0, c->stream>>>(p);
+    break;
+  case 17:
+    route_messages<T, 1, false><<<blocks, 256, 0, c->stream>>>(p);
+    break;
+  case 18:
+    route_messages<T, 8, true><<<blocks, 256, 0, c->stream>>>(p);
+    break;
+  case 19:
+    route_messages<T, 8, false><<<blocks, 256, 0, c->stream>>>(p);
+    break;
   }
 }
 extern "C" bool bsp_cuda_dispatch(void *ptr, unsigned kind, unsigned count,
@@ -798,12 +930,30 @@ extern "C" bool bsp_cuda_dispatch(void *ptr, unsigned kind, unsigned count,
                                   unsigned observables, double epsilon,
                                   double damping, char *error, size_t size) {
   Context *c = static_cast<Context *>(ptr);
-  if (kind > 15) {
+  if (kind > 19) {
     snprintf(error, size, "invalid CUDA kernel");
     return false;
   }
   if (!count)
     return true;
+  if (kind >= 16) {
+    const unsigned packed = kind % 2 ? ROUTE_RECV : ROUTE_SEND;
+    const unsigned local = kind < 18 ? 1 : 8;
+    const size_t real_bytes = c->fp32 ? sizeof(float) : sizeof(double);
+    if (observables && local == 1) {
+      snprintf(error, size, "CUDA q routing requires scalar messages");
+      return false;
+    }
+    if (!c->buffers[ROUTE_INDICES] || !c->buffers[packed] ||
+        !c->buffers[local] ||
+        !fits_range(c->lengths[ROUTE_INDICES] / sizeof(unsigned), base, count) ||
+        !fits_range(c->lengths[packed] / real_bytes, base, count)) {
+      snprintf(error, size, "CUDA routing kernel exceeds buffer");
+      return false;
+    }
+  }
+  if (!checked(cudaSetDevice(c->device), error, size))
+    return false;
   Params p{};
   memcpy(p.b, c->buffers, sizeof(p.b));
   p.n = n;
@@ -823,7 +973,8 @@ extern "C" bool bsp_cuda_end(void *ptr, double *seconds, char *error,
                              size_t size) {
   Context *c = static_cast<Context *>(ptr);
   float ms = 0;
-  if (!checked(cudaEventRecord(c->end, c->stream), error, size) ||
+  if (!checked(cudaSetDevice(c->device), error, size) ||
+      !checked(cudaEventRecord(c->end, c->stream), error, size) ||
       !checked(cudaStreamSynchronize(c->stream), error, size) ||
       !checked(cudaEventElapsedTime(&ms, c->start, c->end), error, size))
     return false;
