@@ -1,5 +1,8 @@
 //! Bounds-checked synchronous CUDA boundary. Device memory stays private.
 mod layout;
+mod partition;
+mod partitioned;
+pub use partitioned::{PartitionedSweep, SweepReport};
 use std::{
     ffi::{c_char, c_void, CStr},
     ptr::NonNull,

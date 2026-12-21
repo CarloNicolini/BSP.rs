@@ -26,6 +26,32 @@ Keep the existing Rust, Python and CLI interfaces compatible. For controlled com
 
 Use the current scalar recurrence and single-device CUDA sweep behavior as independent comparison points. The partition simulator and index tests must run without a GPU. Compile and link CUDA through the repository's existing checks and report real device coverage separately. Select and document tolerances before the device comparison, with explicit handling near epsilon for tests of early stopping.
 
+Start device validation with small random 3-SAT formulas at alpha 4 and fixed seeds.
+Partition one formula across 1, 2, and 4 devices on one host where available.
+Compare messages and the maximum undamped residual against the CPU after each of five sweeps in f32 and f64.
+Record cut incidences and bytes exchanged; multiple independent solves do not satisfy this test.
+The alpha 4.2 capacity campaign is a separate milestone.
+
+The internal `bsp-cuda` sweep engine reuses the CUDA cavity and clause kernels.
+Each device owns disjoint ranges of variables and clauses.
+Only messages that cross these ranges travel between devices.
+The first implementation synchronizes the two phases and does not overlap transfers with computation.
+It uses the explicit input format with u32 offsets, so it does not lift the generator limits in HPC-1.
+It does not replace the default solver backend or implement the full SAT search.
+
+On a Linux host with four allocated GPUs and a CUDA toolkit, run:
+
+```sh
+BSP_TEST_CUDA_DEVICES=0,1,2,3 \
+  cargo test --locked --features cuda --test cuda \
+  partitioned_cuda_small_alpha_four_matches_cpu_after_every_sweep -- --ignored --nocapture
+```
+
+Set `BSP_CUDA_ARCH` for the devices before the build.
+For two visible GPUs, use `BSP_TEST_CUDA_DEVICES=0,1`.
+Use logical device IDs from the process, after any `CUDA_VISIBLE_DEVICES` filter.
+Integrate and validate this single-host path in BSP.rs before the Leonardo campaign.
+
 ## Dependencies and non-goals
 
 This is the foundation for DIMACS and Feistel. The scope ends at sweep execution and its diagnostics. Decimation, fix/release orchestration, backtracking, complexity and bias observables, SAT search, public CLI/Python configuration and multi-node execution belong to later work.
