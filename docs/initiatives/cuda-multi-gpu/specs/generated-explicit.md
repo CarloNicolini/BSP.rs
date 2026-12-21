@@ -52,6 +52,30 @@ For two visible GPUs, use `BSP_TEST_CUDA_DEVICES=0,1`.
 Use logical device IDs from the process, after any `CUDA_VISIBLE_DEVICES` filter.
 Integrate and validate this single-host path in BSP.rs before the Leonardo campaign.
 
+Run the CPU reference test without a GPU:
+
+```sh
+cargo test --locked --test partitioned_reference
+```
+
+The reference computes cavities and updates by global edge identity.
+It does not use the CUDA packing or prefix and suffix products.
+The test compares it with the BSP.rs scalar backend after every sweep on 1, 2, 4, and 7 partitions.
+
+On the GPU host, run the extended suite with the same device list:
+
+```sh
+BSP_TEST_CUDA_DEVICES=0,1,2,3 \
+  cargo test --locked --features cuda --test cuda_partitioned_cases \
+  -- --ignored --nocapture --test-threads=1
+```
+
+The suite covers recovery after an invalid GPU selection.
+It also covers a numerical error on one shard, an empty-clause contradiction, and subnormal cavity products.
+The fixed-work cases use 4,096 and 16,384 variables at alpha 4 and compare every sweep with the CPU partition reference.
+They report setup time, sweep time, cut incidences, message payload, and allocated device buffers.
+These cases do not test capacity beyond one GPU.
+
 ## Dependencies and non-goals
 
 This is the foundation for DIMACS and Feistel. The scope ends at sweep execution and its diagnostics. Decimation, fix/release orchestration, backtracking, complexity and bias observables, SAT search, public CLI/Python configuration and multi-node execution belong to later work.

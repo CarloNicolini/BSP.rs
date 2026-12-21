@@ -659,8 +659,11 @@ extern "C" void *bsp_cuda_new_on(int device, bool fp32, char *error,
                                 size_t size) {
   cudaDeviceProp props;
   if (!checked(cudaSetDevice(device), error, size) ||
-      !checked(cudaGetDeviceProperties(&props, device), error, size))
+      !checked(cudaGetDeviceProperties(&props, device), error, size)) {
+    // The caller receives this error. Do not report it again on a later launch.
+    cudaGetLastError();
     return nullptr;
+  }
   Context *c = new (std::nothrow) Context;
   if (!c) {
     snprintf(error, size, "CUDA owner allocation failed");
