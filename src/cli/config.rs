@@ -1,4 +1,4 @@
-use super::args::{Cli, FeistelEnsemble};
+use super::args::{Cli, CudaTransfer, FeistelEnsemble};
 use bsp_rust::{Backend, ExecutionOptions, Options};
 use serde::Deserialize;
 use std::fs;
@@ -47,6 +47,8 @@ pub struct FileConfig {
     pub threads: Option<usize>,
     pub profile: Option<PathBuf>,
     pub sweeps: Option<usize>,
+    pub cuda_devices: Option<Vec<i32>>,
+    pub cuda_transfer: Option<CudaTransfer>,
     pub messages: Option<PathBuf>,
     pub dump_messages: Option<bool>,
     pub write_formula: Option<PathBuf>,
@@ -66,6 +68,8 @@ pub struct Resolved {
     pub options: Options,
     pub execution: ExecutionOptions,
     pub sweeps: Option<usize>,
+    pub cuda_devices: Option<Vec<i32>>,
+    pub cuda_transfer: Option<CudaTransfer>,
     pub messages: Option<PathBuf>,
     pub dump_messages: bool,
     pub write_formula: Option<PathBuf>,
@@ -95,6 +99,8 @@ impl From<&Cli> for FileConfig {
             threads: cli.threads,
             profile: cli.profile.clone(),
             sweeps: cli.sweeps,
+            cuda_devices: cli.cuda_devices.clone(),
+            cuda_transfer: cli.cuda_transfer,
             messages: cli.messages.clone(),
             dump_messages: cli.dump_messages.then_some(true),
             write_formula: cli.write_formula.clone(),
@@ -185,6 +191,12 @@ impl FileConfig {
         }
         if let Some(value) = self.sweeps {
             resolved.sweeps = Some(value);
+        }
+        if let Some(ids) = &self.cuda_devices {
+            resolved.cuda_devices = Some(ids.clone());
+        }
+        if let Some(transfer) = self.cuda_transfer {
+            resolved.cuda_transfer = Some(transfer);
         }
         if let Some(path) = &self.messages {
             resolved.messages = Some(path.clone());

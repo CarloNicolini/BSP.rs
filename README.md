@@ -50,6 +50,35 @@ and `output`. Exit code 0 means a verified SAT assignment. Exit code 1 means a h
 failure or a limit. Exit code 2 means invalid input. After a GPU-capable `make` build,
 select `--backend metal`, `cuda`, or `cuda-f32` at run time.
 
+For fixed CUDA sweeps on one Linux host, select the devices explicitly:
+
+```sh
+bsp-rust --generate 3 4 100000 --seed 17 --sweeps 5 \
+  --backend cuda --cuda-devices 0,1 --cuda-transfer auto
+```
+
+You can use one DIMACS file in place of `--generate`.
+`--cuda-devices` uses the logical IDs that CUDA exposes after any `CUDA_VISIBLE_DEVICES` filter.
+Use one ID for a baseline or multiple IDs to split a formula that exceeds one GPU's memory.
+`cuda` uses double precision. `cuda-f32` uses single precision.
+Without `--cuda-devices`, the CLI keeps the existing execution path.
+Partitioned execution supports only `--sweeps`, not the full SAT search or Feistel formulas.
+
+The equivalent `--config` TOML fields are:
+
+```toml
+backend = "cuda"
+sweeps = 5
+cuda_devices = [0, 1]
+cuda_transfer = "auto"
+```
+
+`auto` is the default. It uses direct GPU copies where CUDA supports them and host memory for other pairs.
+Use `host` to force all exchanges through host memory for comparison.
+The JSON report lists the device allocations and the edges that cross between devices.
+It also reports the bytes sent by each copy method across all sweeps.
+Setup and final readback times appear separately from sweep time.
+
 To solve multiple DIMACS inputs sequentially, pass paths or directories:
 
 ```sh
