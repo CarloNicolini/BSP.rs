@@ -114,9 +114,26 @@ fn partitioned_cuda_subnormal_cavities_match_cpu_reference() {
 #[ignore = "requires two or more NVIDIA GPUs on one host"]
 fn partitioned_cuda_fixed_work_matches_cpu_reference() {
     let ids = devices();
-    let mut counts = vec![1, 2, ids.len()];
-    counts.dedup();
-    for n in [4_096, 16_384] {
+    let compare_peer = std::env::var("BSP_TEST_CUDA_COMPARE_PEER").as_deref() == Ok("1");
+    if compare_peer {
+        assert_eq!(ids.len(), 4, "select four GPUs for the peer comparison");
+    }
+    let sizes: &[_] = if compare_peer {
+        &[4_096, 16_384, 65_536]
+    } else {
+        &[4_096, 16_384]
+    };
+    let modes = if compare_peer {
+        vec![(1, false), (4, false), (4, true)]
+    } else {
+        let mut counts = vec![1, 2, ids.len()];
+        counts.dedup();
+        counts.into_iter().map(|count| (count, false)).collect()
+    };
+    const VERIFY: usize = 10;
+    const WARMUP: usize = 5;
+    const SAMPLES: usize = 20;
+    for &n in sizes {
         let f = Formula::random(3, 4.0, n, 17).unwrap();
         let (offsets, literals) = incidence(&f);
         let initial: Vec<_> = (0..f.edges())
@@ -124,7 +141,7 @@ fn partitioned_cuda_fixed_work_matches_cpu_reference() {
             .collect();
         for fp32 in [true, false] {
             let tolerance = if fp32 { 3e-6 } else { 3e-13 };
-            for &count in &counts {
+            for &(count, force_host) in &modes {
                 let start = std::time::Instant::now();
                 let mut gpu = PartitionedSweep::new(
                     n,
@@ -133,33 +150,40 @@ fn partitioned_cuda_fixed_work_matches_cpu_reference() {
                     &initial,
                     &ids[..count],
                     fp32,
-                    false,
+                    force_host,
                 )
                 .unwrap();
                 let setup_ms = start.elapsed().as_secs_f64() * 1e3;
                 let mut eta = initial.clone();
-                let mut timings = Vec::new();
-                for step in 0..10 {
-                    let (expected, residual) = partitioned_reference::sweep(&f, &eta, count, 0.2);
+                let mut timings = [0.0; SAMPLES];
+                let cut = gpu.cut_edges();
+                let payload = 2 * cut * if fp32 { 4 } else { 8 };
+                for step in 0..VERIFY + WARMUP + SAMPLES {
                     let report = gpu.sweep(0.2).unwrap();
                     assert!(report.completed, "{report:?}");
-                    assert!((residual - report.residual).abs() <= tolerance);
-                    assert_eq!(
-                        report.host_bytes + report.peer_bytes,
-                        2 * gpu.cut_edges() * if fp32 { 4 } else { 8 }
-                    );
-                    gpu.snapshot(&mut eta).unwrap();
-                    for (i, (&a, &b)) in eta.iter().zip(&expected).enumerate() {
-                        assert!((a - b).abs() <= tolerance, "n={n} edge={i}: {a} != {b}");
+                    assert_eq!(report.host_bytes + report.peer_bytes, payload);
+                    if compare_peer && count > 1 {
+                        assert!(cut > 0);
+                        let host = if force_host { payload } else { 0 };
+                        assert_eq!(report.host_bytes, host, "unexpected copy path: {report:?}");
                     }
-                    if step >= 3 {
-                        timings.push(report.wall_seconds * 1e3);
+                    if step < VERIFY {
+                        let (expected, residual) =
+                            partitioned_reference::sweep(&f, &eta, count, 0.2);
+                        assert!((residual - report.residual).abs() <= tolerance);
+                        gpu.snapshot(&mut eta).unwrap();
+                        for (i, (&a, &b)) in eta.iter().zip(&expected).enumerate() {
+                            assert!((a - b).abs() <= tolerance, "n={n} edge={i}: {a} != {b}");
+                        }
+                    } else if step >= VERIFY + WARMUP {
+                        timings[step - VERIFY - WARMUP] = report.wall_seconds * 1e3;
                     }
-                    if step == 9 {
+                    if step + 1 == VERIFY + WARMUP + SAMPLES {
                         timings.sort_by(f64::total_cmp);
+                        let median = (timings[SAMPLES / 2 - 1] + timings[SAMPLES / 2]) / 2.0;
                         eprintln!(
-                            "n={n} E={} alpha=4 seed=17 fp32={fp32} gpus={count} setup_ms={setup_ms:.3} sweep_ms={:.3} min_ms={:.3} max_ms={:.3} cut={} host_bytes={} peer_bytes={} device_bytes={:?}",
-                            f.edges(), timings[3], timings[0], timings[6], gpu.cut_edges(),
+                            "n={n} E={} alpha=4 seed=17 fp32={fp32} gpus={count} force_host={force_host} setup_ms={setup_ms:.3} sweep_ms={median:.3} min_ms={:.3} max_ms={:.3} cut={cut} host_bytes={} peer_bytes={} device_bytes={:?}",
+                            f.edges(), timings[0], timings[SAMPLES - 1],
                             report.host_bytes, report.peer_bytes, gpu.allocated_bytes(),
                         );
                     }
