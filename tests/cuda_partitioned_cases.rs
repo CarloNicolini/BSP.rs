@@ -116,15 +116,18 @@ fn partitioned_cuda_fixed_work_matches_cpu_reference() {
     let ids = devices();
     let compare_peer = std::env::var("BSP_TEST_CUDA_COMPARE_PEER").as_deref() == Ok("1");
     if compare_peer {
-        assert_eq!(ids.len(), 4, "select four GPUs for the peer comparison");
+        assert!(matches!(ids.len(), 4 | 8), "select four or eight GPUs");
     }
     let sizes: &[_] = if compare_peer {
         &[4_096, 16_384, 65_536]
     } else {
         &[4_096, 16_384]
     };
-    let modes = if compare_peer {
-        vec![(1, false), (4, false), (4, true)]
+    let modes: Vec<_> = if compare_peer {
+        [(1, false), (4, false), (4, true), (8, false), (8, true)]
+            .into_iter()
+            .filter(|&(count, _)| count <= ids.len())
+            .collect()
     } else {
         let mut counts = vec![1, 2, ids.len()];
         counts.dedup();

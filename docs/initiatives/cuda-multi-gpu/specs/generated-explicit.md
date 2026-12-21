@@ -78,15 +78,15 @@ These cases do not test capacity beyond one GPU.
 
 ### Compare direct copies with copies through host memory
 
-Use four A100 GPUs on one node.
-For example, use four of the eight GPUs on EC2 `p4d.24xlarge`.
+Use four or eight A100 GPUs on one node.
+Use all eight GPUs on EC2 `p4d.24xlarge` to include the eight-GPU comparison.
 Use an allocated Booster node on Leonardo for the final measurement.
 The AWS node uses NVSwitch, and the Leonardo node uses NVLink 3.0.
 The result from one system does not predict the result from the other.
 
 Record the node, GPU model, driver, runtime, and build tools.
 Make sure that the selected GPU pairs support NVLink.
-On EC2, set `CUDA_VISIBLE_DEVICES=0,1,2,3` to select four GPUs.
+On EC2, replace the `BSP_TEST_CUDA_DEVICES` list below with `0,1,2,3,4,5,6,7` for eight GPUs.
 On Leonardo, keep the GPU filter from Slurm.
 
 ```sh
@@ -103,14 +103,15 @@ BSP_CUDA_ARCH=80 BSP_TEST_CUDA_DEVICES=0,1,2,3 BSP_TEST_CUDA_COMPARE_PEER=1 \
 The test uses random 3-SAT at alpha 4 with seed 17 and 4,096, 16,384, and 65,536 variables.
 It uses the same initial messages in single and double precision.
 It compares one GPU, four GPUs with direct copies, and four GPUs with forced copies through host memory.
+With eight GPUs, the test also compares both copy paths on eight GPUs.
 The direct case fails if any partition sends data through host memory.
 The forced case fails if any partition sends data directly.
 
 Each case compares its first ten sweeps with the CPU reference.
 After five more sweeps to warm up the GPU, it measures twenty consecutive sweeps.
 The timer excludes setup, CPU comparisons, and message readback.
-Compare the two four-GPU medians to measure the effect of the copy path.
-Compare the direct four-GPU median with the one-GPU median to measure the effect of partitioning.
+Compare the two copy paths at the same GPU count to measure the effect of the copy path.
+Compare each direct median with the one-GPU median to measure the effect of partitioning.
 The test measures sweep time and does not measure solver time or capacity.
 
 ## Dependencies and non-goals
