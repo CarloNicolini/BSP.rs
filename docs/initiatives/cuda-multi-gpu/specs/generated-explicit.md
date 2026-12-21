@@ -6,7 +6,8 @@
 
 **Parents:** [Manifest](../spec-manifest.md) · [Decision record](../decision-record.md)
 
-An internal experiment generates one explicit formula in host RAM, partitions its state across a configurable set of GPUs on one server and runs synchronous survey-propagation sweeps.
+The sweep path builds one explicit formula in host RAM and splits its state across selected GPUs on one server.
+The GPUs synchronize between phases of each survey-propagation sweep.
 
 ## Requirements and acceptance
 
@@ -38,6 +39,8 @@ Only messages that cross these ranges travel between devices.
 The first implementation synchronizes the two phases and does not overlap transfers with computation.
 It uses the explicit input format with u32 offsets, so it does not lift the generator limits in HPC-1.
 It does not replace the default solver backend or implement the full SAT search.
+The CLI exposes this path for fixed sweeps with `--cuda-devices`.
+See the [CLI example](../../../../README.md#quick-start-bsp-rust).
 
 On a Linux host with four allocated GPUs and a CUDA toolkit, run:
 
@@ -50,7 +53,15 @@ BSP_TEST_CUDA_DEVICES=0,1,2,3 \
 Set `BSP_CUDA_ARCH` for the devices before the build.
 For two visible GPUs, use `BSP_TEST_CUDA_DEVICES=0,1`.
 Use logical device IDs from the process, after any `CUDA_VISIBLE_DEVICES` filter.
-Integrate and validate this single-host path in BSP.rs before the Leonardo campaign.
+With two visible GPUs, run the CLI comparison:
+
+```sh
+cargo test --locked --release --features cuda --test cli \
+  cli_partitioned_cuda_matches_cpu_and_reports_host_exchange -- --exact --ignored
+```
+
+The CLI test compares generated and mixed-width DIMACS inputs with CPU results.
+It uses both precisions and checks the payload through host memory.
 
 Run the CPU reference test without a GPU:
 
@@ -116,7 +127,8 @@ The test measures sweep time and does not measure solver time or capacity.
 
 ## Dependencies and non-goals
 
-This is the foundation for DIMACS and Feistel. The scope ends at sweep execution and its diagnostics. Decimation, fix/release orchestration, backtracking, complexity and bias observables, SAT search, public CLI/Python configuration and multi-node execution belong to later work.
+The scope covers explicit generated and DIMACS sweeps and their diagnostics.
+It excludes Feistel, decimation, fix/release orchestration, backtracking, complexity and bias observables, full SAT search, Python configuration, and multi-node execution.
 
 ## Open items
 

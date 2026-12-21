@@ -10,6 +10,14 @@ use std::sync::Arc;
 use std::time::Duration;
 use std::{fs, process::ExitCode};
 
+#[derive(serde::Serialize)]
+struct SweepOutput<'a> {
+    #[serde(flatten)]
+    fields: &'a serde_json::Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    messages: Option<&'a [f64]>,
+}
+
 pub fn run_single(
     resolved: Resolved,
     batch: Option<BatchContext<'_>>,
@@ -23,6 +31,8 @@ pub fn run_single(
         options,
         execution,
         sweeps,
+        cuda_devices,
+        cuda_transfer,
         messages,
         dump_messages,
         write_formula: export,
@@ -31,6 +41,8 @@ pub fn run_single(
         update_frequency,
         stream_table,
     } = resolved;
+    #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+    let _ = (cuda_devices, cuda_transfer);
     options.validate()?;
     if preserve_literal_order && source.is_none() {
         return Err("--preserve-literal-order requires a DIMACS input".into());
@@ -131,6 +143,56 @@ pub fn run_single(
             "topology_bytes": formula.topology_bytes()
         })
     });
+    let unique_output = output.is_none();
+    let report_path = output.unwrap_or_else(|| {
+        output::default_path(
+            &formula_name,
+            options.seed,
+            options.backtrack_ratio,
+            execution.backend,
+        )
+    });
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    if let Some(devices) = cuda_devices {
+        let sweeps = sweeps.expect("resolved CUDA sweep count");
+        clock.enter(BSP);
+        let (report, eta) = super::partitioned::run(
+            &formula,
+            &options,
+            super::partitioned::Settings {
+                devices: &devices,
+                transfer: cuda_transfer.unwrap_or_default(),
+                backend: execution.backend,
+                sweeps,
+            },
+            messages.as_deref(),
+            construction_started,
+        )?;
+        if let Some(path) = &execution.profile {
+            let profile = serde_json::json!({
+                "execution": report["execution"],
+                "seed": options.seed, "n": formula.n(), "m": formula.m(), "edges": formula.edges(),
+                "sp_sweeps": sweeps, "flips": 0, "wall_seconds": construction_started.elapsed().as_secs_f64(),
+                "arch": std::env::consts::ARCH, "os": std::env::consts::OS,
+                "package_version": env!("CARGO_PKG_VERSION"), "compiler": env!("BSP_RUSTC"),
+                "build_profile": env!("BSP_BUILD_PROFILE"), "rustflags": env!("BSP_RUSTFLAGS")
+            });
+            fs::write(path, serde_json::to_vec_pretty(&profile)?)?;
+        }
+        finish(
+            live,
+            &clock,
+            &report_path,
+            unique_output,
+            &SweepOutput {
+                fields: &report,
+                messages: dump_messages.then_some(eta.as_slice()),
+            },
+            &report,
+            batch,
+        )?;
+        return Ok(ExitCode::SUCCESS);
+    }
     let mut solver = Solver::with_execution(formula.clone(), options.clone(), execution.clone())?;
     let watched = clock.clone();
     solver.on_walksat(Arc::new(move || watched.enter(WALKSAT)));
@@ -143,15 +205,6 @@ pub fn run_single(
             path,
         )?)?)?;
     }
-    let unique_output = output.is_none();
-    let report_path = output.unwrap_or_else(|| {
-        output::default_path(
-            &formula_name,
-            options.seed,
-            options.backtrack_ratio,
-            execution.backend,
-        )
-    });
     if let Some(sweeps) = sweeps {
         if sweeps == 0 {
             return Err("--sweeps must be positive".into());
@@ -176,14 +229,7 @@ pub fn run_single(
         if let Some(topology) = topology_report {
             report["topology"] = topology;
         }
-        #[derive(serde::Serialize)]
-        struct SweepReport<'a> {
-            #[serde(flatten)]
-            fields: &'a serde_json::Value,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            messages: Option<&'a [f64]>,
-        }
-        let output = SweepReport {
+        let output = SweepOutput {
             fields: &report,
             messages: dump_messages.then(|| solver.messages()),
         };

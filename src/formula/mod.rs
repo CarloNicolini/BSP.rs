@@ -202,6 +202,41 @@ impl Formula {
     pub fn edges(&self) -> usize {
         self.0.edges()
     }
+
+    /// Create a CUDA sweep for this explicit formula without building solver state.
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    #[doc(hidden)]
+    pub fn cuda_partitioned_sweep(
+        &self,
+        messages: &[f64],
+        devices: &[i32],
+        fp32: bool,
+        force_host: bool,
+    ) -> Result<bsp_cuda::PartitionedSweep> {
+        let f = self.data();
+        if f.feistel.is_some() {
+            return Err(Error(
+                "partitioned CUDA requires an explicit formula".into(),
+            ));
+        }
+        let uniform_offsets;
+        let offsets = if f.width == 0 {
+            f.offsets.as_slice()
+        } else {
+            uniform_offsets = (0..=f.m()).map(|c| f.offset(c) as u32).collect::<Vec<_>>();
+            &uniform_offsets
+        };
+        Ok(bsp_cuda::PartitionedSweep::new(
+            f.n,
+            offsets,
+            &f.literals,
+            messages,
+            devices,
+            fp32,
+            force_host,
+        )?)
+    }
+
     /// Explicitly materialize clauses. Solving an implicit formula never calls this method.
     pub fn clauses(&self) -> Vec<Vec<i32>> {
         (0..self.m())

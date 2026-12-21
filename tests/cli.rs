@@ -31,6 +31,109 @@ fn summary(output: &std::process::Output) -> serde_json::Value {
 }
 
 #[test]
+fn cli_validates_partitioned_cuda_options_before_opening_a_device() {
+    let dir = temp_dir("cuda-validation");
+    let cases: &[(&[&str], &str)] = &[
+        (&["--cuda-transfer", "host"], "requires --cuda-devices"),
+        (&["--cuda-devices", "0,0"], "distinct nonnegative"),
+        (
+            &["--cuda-devices", "0,1", "--sweeps", "2"],
+            "requires --backend cuda or cuda-f32",
+        ),
+        (
+            &["--cuda-devices", "0,1", "--backend", "cuda"],
+            "positive --sweeps",
+        ),
+    ];
+    for (args, expected) in cases {
+        let output = run(&dir, args);
+        assert!(!output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(expected), "{stderr}");
+    }
+
+    fs::write(
+        dir.join("cuda.toml"),
+        "backend = \"cuda\"\nsweeps = 2\ncuda_devices = [0, 0]\ncuda_transfer = \"host\"\n",
+    )
+    .unwrap();
+    let configured = run(&dir, &["--config", "cuda.toml"]);
+    assert!(!configured.status.success());
+    assert!(String::from_utf8_lossy(&configured.stderr).contains("distinct nonnegative"));
+    let overridden = run(&dir, &["--config", "cuda.toml", "--cuda-devices", "0,1"]);
+    assert!(!overridden.status.success());
+    let stderr = String::from_utf8_lossy(&overridden.stderr);
+    let expected = if cfg!(all(feature = "cuda", target_os = "linux")) {
+        "provide exactly one DIMACS path"
+    } else {
+        "requires Linux and a build with --features cuda"
+    };
+    assert!(stderr.contains(expected), "{stderr}");
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(all(feature = "cuda", target_os = "linux"))]
+#[test]
+#[ignore = "requires two visible CUDA devices"]
+fn cli_partitioned_cuda_matches_cpu_and_reports_host_exchange() {
+    let dir = temp_dir("cuda-partitioned");
+    fs::write(
+        dir.join("mixed.cnf"),
+        "p cnf 4 4\n1 -2 0\n2 3 -4 0\n-1 4 0\n-3 -4 0\n",
+    )
+    .unwrap();
+    for source in [&["--generate", "3", "4", "65"][..], &["mixed.cnf"][..]] {
+        let execute = |backend: &str, extra: &[&str]| {
+            let mut args = vec![
+                "--backend",
+                backend,
+                "--no-progress",
+                "--sweeps",
+                "5",
+                "--dump-messages",
+                "--output",
+                "result.json",
+            ];
+            args.extend_from_slice(source);
+            args.extend_from_slice(extra);
+            let output = run(&dir, &args);
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            serde_json::from_slice::<serde_json::Value>(&fs::read(dir.join("result.json")).unwrap())
+                .unwrap()
+        };
+        let cpu = execute("cpu", &[]);
+        for (backend, width, tolerance) in [("cuda", 8, 1e-10), ("cuda-f32", 4, 1e-4)] {
+            let gpu = execute(
+                backend,
+                &["--cuda-devices", "0,1", "--cuda-transfer", "host"],
+            );
+            let transfer = &gpu["execution"]["partitioned_cuda"];
+            let cut_edges = transfer["cut_edges"].as_u64().unwrap();
+            assert!(cut_edges > 0);
+            assert_eq!(transfer["devices"], serde_json::json!([0, 1]));
+            assert_eq!(transfer["host_bytes"], 5 * 2 * width * cut_edges);
+            assert_eq!(transfer["peer_bytes"], 0);
+            assert_eq!(gpu["sweeps"], 5);
+            assert!(
+                (cpu["residual"].as_f64().unwrap() - gpu["residual"].as_f64().unwrap()).abs()
+                    < tolerance
+            );
+            let expected = cpu["messages"].as_array().unwrap();
+            let actual = gpu["messages"].as_array().unwrap();
+            assert_eq!(actual.len(), expected.len());
+            for (a, b) in actual.iter().zip(expected) {
+                assert!((a.as_f64().unwrap() - b.as_f64().unwrap()).abs() < tolerance);
+            }
+        }
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn version_matches_package_without_a_formula() {
     for flag in ["--version", "-V"] {
         let output = Command::new(env!("CARGO_BIN_EXE_bsp-rust"))
@@ -141,6 +244,8 @@ fn cli_documents_options_and_rejects_invalid_input() {
     assert!(output.status.success());
     let help = String::from_utf8(output.stdout).unwrap();
     assert!(help.contains("--generate"));
+    assert!(help.contains("--cuda-devices"));
+    assert!(help.contains("--cuda-transfer"));
     assert!(help.contains("<K> <ALPHA> <N>"));
     assert!(help.contains("[default: 0.9]"));
     assert!(help.contains("[default: 0.01]"));

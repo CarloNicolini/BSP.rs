@@ -24,6 +24,14 @@ impl From<BackendArg> for Backend {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CudaTransfer {
+    #[default]
+    Auto,
+    Host,
+}
+
 const AFTER_HELP: &str = "\
 The formula timer covers reading or generating the formula and building the solver.
 The BSP timer covers survey propagation, decimation, and backtracking.
@@ -34,7 +42,7 @@ The full JSON result goes to a file.
 --stream-table PATH writes progress rows as TSV for gnuplot or tail -f.
 Stdout then prints one JSON object with the status and the main counters.
 The JSON field residual is the largest undamped message change in the last sweep.
-Exit code 0 means a verified SAT assignment.
+Exit code 0 means a verified SAT assignment, completed sweeps, or a completed export.
 Exit code 1 means a heuristic failure or a limit.
 Exit code 2 means invalid input.
 For batches, each input produces a JSON summary followed by one aggregate summary.
@@ -163,6 +171,14 @@ pub struct Cli {
     /// Run this many survey-propagation sweeps and skip BSP search
     #[arg(long, value_name = "N")]
     pub sweeps: Option<usize>,
+
+    /// CUDA device IDs for partitioned sweeps, in CUDA_VISIBLE_DEVICES order
+    #[arg(long, value_delimiter = ',', value_name = "ID[,ID...]")]
+    pub cuda_devices: Option<Vec<i32>>,
+
+    /// Transfer between selected CUDA devices [default: auto]
+    #[arg(long, value_enum)]
+    pub cuda_transfer: Option<CudaTransfer>,
 
     /// Load a flat JSON array of starting messages
     #[arg(long, value_name = "PATH")]
